@@ -1,0 +1,406 @@
+# Sandbox apply workflow (runs on merge to main or manual workflow_dispatch).
+# Protected by the GitHub Environment `sandbox` (configure required reviewers in
+# Settings -> Environments -> sandbox).
+#
+# DEMO_MODE defaults to true (`vars.DEMO_MODE != 'false'`) so forks stay safe
+# and free: it runs mock plans + a simulated apply/destroy and posts a summary.
+# Set repository/environment variable DEMO_MODE=false to run a real OIDC/WIF
+# terraform apply into your personal sandbox account or project.
+name: Sandbox Vending Apply
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "config/aws/sandbox/**/*.json"
+      - "config/gcp/sandbox/**/*.json"
+  workflow_dispatch:
+    inputs:
+      config_path:
+        description: "Sandbox JSON path relative to repo root (e.g. config/aws/sandbox/demo/demo.json)"
+        required: true
+        type: string
+      action:
+        description: "Operation to perform"
+        required: true
+        default: "apply"
+        type: choice
+        options:
+          - apply
+          - destroy
+
+permissions:
+  contents: read
+  id-token: write
+  issues: write
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VERSION: "1.9.8"
+  GCP_PLAN_AWS_CONFIG: ../config/aws/example/example-prod/example-prod.json
+
+jobs:
+  detect-changes:
+    name: detect-sandbox-changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+      changes: ${{ steps.detect.outputs.changes }}
+      demo_mode: ${{ steps.detect.outputs.demo_mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Detect added, updated, or deleted sandbox configs
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CONFIG_PATH: ${{ inputs.config_path }}
+          INPUT_ACTION: ${{ inputs.action }}
+          DEMO_MODE_VAR: ${{ vars.DEMO_MODE }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def extract_meta(path_str: str, doc: dict, action: str) -> dict:
+              parts = Path(path_str).parts
+              cloud = parts[1] if len(parts) > 1 else "aws"
+              tags = doc.get("mandatory_tags") if isinstance(doc.get("mandatory_tags"), dict) else {}
+              vpc = doc.get("vpc") if isinstance(doc.get("vpc"), dict) else {}
+              return {
+                  "action": action,
+                  "cloud": cloud,
+                  "config_path": path_str,
+                  "name": str(doc.get("account_name") or doc.get("project_id") or Path(path_str).stem),
+                  "vpc_cidr": str(vpc.get("cidr_block") or ""),
+                  "tshirt_size": str(vpc.get("tshirt_size") or ""),
+                  "owner_email": str(doc.get("owner_email") or tags.get("Owner") or ""),
+                  "team": str(doc.get("business_unit") or tags.get("Team") or ""),
+                  "expires_at": str(doc.get("expires_at") or tags.get("ExpiresAt") or ""),
+                  "request_issue": doc.get("request_issue"),
+              }
+
+          changes = []
+          event_name = os.environ["EVENT_NAME"]
+          if event_name == "workflow_dispatch":
+              path_str = os.environ["INPUT_CONFIG_PATH"].strip()
+              action = os.environ.get("INPUT_ACTION", "apply").strip() or "apply"
+              doc = json.loads(Path(path_str).read_text(encoding="utf-8"))
+              changes.append(extract_meta(path_str, doc, action))
+          else:
+              diff = subprocess.check_output(
+                  [
+                      "git",
+                      "diff",
+                      "--name-status",
+                      "HEAD~1",
+                      "HEAD",
+                      "--",
+                      "config/aws/sandbox",
+                      "config/gcp/sandbox",
+                  ],
+                  text=True,
+              )
+              for line in diff.splitlines():
+                  if not line.strip():
+                      continue
+                  cols = line.split("\t")
+                  status = cols[0]
+                  if status.startswith("R") and len(cols) >= 3:
+                      path_str = cols[2]
+                      doc = json.loads(Path(path_str).read_text(encoding="utf-8"))
+                      changes.append(extract_meta(path_str, doc, "apply"))
+                  elif status in ("A", "M") and len(cols) >= 2 and cols[1].endswith(".json"):
+                      path_str = cols[1]
+                      doc = json.loads(Path(path_str).read_text(encoding="utf-8"))
+                      changes.append(extract_meta(path_str, doc, "apply"))
+                  elif status == "D" and len(cols) >= 2 and cols[1].endswith(".json"):
+                      path_str = cols[1]
+                      raw = subprocess.check_output(["git", "show", f"HEAD~1:{path_str}"], text=True)
+                      doc = json.loads(raw)
+                      changes.append(extract_meta(path_str, doc, "destroy"))
+
+          demo_mode = "false" if os.environ.get("DEMO_MODE_VAR", "").strip().lower() == "false" else "true"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_changes={'true' if changes else 'false'}\n")
+              fh.write(f"changes={json.dumps(changes)}\n")
+              fh.write(f"demo_mode={demo_mode}\n")
+          print(f"demo_mode={demo_mode}, changes={len(changes)}")
+          PY
+
+  apply-sandbox:
+    name: apply (${{ matrix.change.cloud }} / ${{ matrix.change.name }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: sandbox
+    strategy:
+      fail-fast: false
+      matrix:
+        change: ${{ fromJson(needs.detect-changes.outputs.changes) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # --- DEMO_MODE=true (default): mock plan + simulated apply/destroy ---
+      - name: Run simulated apply (DEMO_MODE=true)
+        if: needs.detect-changes.outputs.demo_mode == 'true' && matrix.change.action == 'apply'
+        env:
+          CLOUD: ${{ matrix.change.cloud }}
+          CONFIG_PATH: ${{ matrix.change.config_path }}
+          SANDBOX_NAME: ${{ matrix.change.name }}
+          VPC_CIDR: ${{ matrix.change.vpc_cidr }}
+          TSHIRT_SIZE: ${{ matrix.change.tshirt_size }}
+          OWNER_EMAIL: ${{ matrix.change.owner_email }}
+          EXPIRES_AT: ${{ matrix.change.expires_at }}
+          GITHUB_TOKEN: ""
+        run: |
+          set -euo pipefail
+          if [ "${CLOUD}" = "aws" ]; then
+            ./scripts/plan-with-c7n-moto.sh "../${CONFIG_PATH}" 2>&1 | tee /tmp/demo-plan.txt
+          else
+            ./scripts/plan-with-gcp-mock.sh "${GCP_PLAN_AWS_CONFIG}" "../${CONFIG_PATH}" 2>&1 | tee /tmp/demo-plan.txt
+          fi
+          summary_line=$(grep -E '^Plan:|^No changes\.' /tmp/demo-plan.txt | tail -n 1 || echo "Plan completed")
+          {
+            echo "## Simulated Sandbox Apply (DEMO_MODE=true)"
+            echo ""
+            echo "No cloud resources were created because \`DEMO_MODE\` is \`true\` (default)."
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Cloud | \`${CLOUD}\` |"
+            echo "| Name | \`${SANDBOX_NAME}\` |"
+            echo "| VPC Size | \`${TSHIRT_SIZE}\` |"
+            echo "| VPC CIDR | \`${VPC_CIDR}\` |"
+            echo "| Owner | \`${OWNER_EMAIL}\` |"
+            echo "| Expiry Date | \`${EXPIRES_AT}\` |"
+            echo "| Mock Plan | \`${summary_line}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run simulated destroy (DEMO_MODE=true)
+        if: needs.detect-changes.outputs.demo_mode == 'true' && matrix.change.action == 'destroy'
+        env:
+          CLOUD: ${{ matrix.change.cloud }}
+          SANDBOX_NAME: ${{ matrix.change.name }}
+          VPC_CIDR: ${{ matrix.change.vpc_cidr }}
+          OWNER_EMAIL: ${{ matrix.change.owner_email }}
+          EXPIRES_AT: ${{ matrix.change.expires_at }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Simulated Sandbox Decommission (DEMO_MODE=true)"
+            echo ""
+            echo "Removed expired sandbox config from Git. No live cloud API calls were made because \`DEMO_MODE\` is \`true\`."
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Cloud | \`${CLOUD}\` |"
+            echo "| Name | \`${SANDBOX_NAME}\` |"
+            echo "| VPC CIDR | \`${VPC_CIDR}\` |"
+            echo "| Owner | \`${OWNER_EMAIL}\` |"
+            echo "| Expired On | \`${EXPIRES_AT}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # --- DEMO_MODE=false: real OIDC / WIF authentication (no static keys) ---
+      - name: Verify AWS OIDC role secret is configured
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.cloud == 'aws' && matrix.change.action == 'apply'
+        env:
+          AWS_SANDBOX_APPLY_ROLE_ARN: ${{ secrets.AWS_SANDBOX_APPLY_ROLE_ARN }}
+        run: |
+          if [ -z "${AWS_SANDBOX_APPLY_ROLE_ARN}" ]; then
+            echo "DEMO_MODE=false requires secrets.AWS_SANDBOX_APPLY_ROLE_ARN (GitHub OIDC role)." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS credentials via GitHub OIDC
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.cloud == 'aws' && matrix.change.action == 'apply'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_SANDBOX_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_SANDBOX_REGION || 'us-east-1' }}
+
+      - name: Verify GCP Workload Identity secrets are configured
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.cloud == 'gcp' && matrix.change.action == 'apply'
+        env:
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SANDBOX_APPLY_SERVICE_ACCOUNT: ${{ secrets.GCP_SANDBOX_APPLY_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "${GCP_WORKLOAD_IDENTITY_PROVIDER}" ] || [ -z "${GCP_SANDBOX_APPLY_SERVICE_ACCOUNT}" ]; then
+            echo "DEMO_MODE=false for GCP requires secrets.GCP_WORKLOAD_IDENTITY_PROVIDER and secrets.GCP_SANDBOX_APPLY_SERVICE_ACCOUNT." >&2
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.cloud == 'gcp' && matrix.change.action == 'apply'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SANDBOX_APPLY_SERVICE_ACCOUNT }}
+
+      - name: Terraform apply (real AWS sandbox, DEMO_MODE=false)
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.cloud == 'aws' && matrix.change.action == 'apply'
+        working-directory: root
+        env:
+          CONFIG_PATH: ${{ matrix.change.config_path }}
+          SANDBOX_NAME: ${{ matrix.change.name }}
+          VPC_CIDR: ${{ matrix.change.vpc_cidr }}
+          OWNER_EMAIL: ${{ matrix.change.owner_email }}
+          EXPIRES_AT: ${{ matrix.change.expires_at }}
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+          terraform plan -input=false -no-color \
+            -var="enable_aws=true" \
+            -var="enable_gcp=false" \
+            -var="config_path=../${CONFIG_PATH}" \
+            -out=tfplan
+          terraform apply -input=false -no-color -auto-approve tfplan
+          vpc_id=$(terraform output -raw vpc_id)
+          {
+            echo "## Real AWS Sandbox Apply (DEMO_MODE=false)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Account / Sandbox | \`${SANDBOX_NAME}\` |"
+            echo "| VPC ID | \`${vpc_id}\` |"
+            echo "| VPC CIDR | \`${VPC_CIDR}\` |"
+            echo "| Owner | \`${OWNER_EMAIL}\` |"
+            echo "| Expiry Date | \`${EXPIRES_AT}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform apply (real GCP sandbox, DEMO_MODE=false)
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.cloud == 'gcp' && matrix.change.action == 'apply'
+        working-directory: root
+        env:
+          CONFIG_PATH: ${{ matrix.change.config_path }}
+          SANDBOX_NAME: ${{ matrix.change.name }}
+          VPC_CIDR: ${{ matrix.change.vpc_cidr }}
+          OWNER_EMAIL: ${{ matrix.change.owner_email }}
+          EXPIRES_AT: ${{ matrix.change.expires_at }}
+          SANDBOX_GCP_PROJECT_ID: ${{ vars.SANDBOX_GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+          terraform plan -input=false -no-color \
+            -var="enable_aws=false" \
+            -var="enable_gcp=true" \
+            -var="gcp_config_path=../${CONFIG_PATH}" \
+            -var="gcp_project_id_override=${SANDBOX_GCP_PROJECT_ID}" \
+            -out=tfplan
+          terraform apply -input=false -no-color -auto-approve tfplan
+          network_id=$(terraform output -raw network_id)
+          {
+            echo "## Real GCP Sandbox Apply (DEMO_MODE=false)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Project / Sandbox | \`${SANDBOX_NAME}\` |"
+            echo "| Network ID | \`${network_id}\` |"
+            echo "| VPC CIDR | \`${VPC_CIDR}\` |"
+            echo "| Owner | \`${OWNER_EMAIL}\` |"
+            echo "| Expiry Date | \`${EXPIRES_AT}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record real-mode decommission note (DEMO_MODE=false)
+        if: needs.detect-changes.outputs.demo_mode == 'false' && matrix.change.action == 'destroy'
+        env:
+          CLOUD: ${{ matrix.change.cloud }}
+          SANDBOX_NAME: ${{ matrix.change.name }}
+          VPC_CIDR: ${{ matrix.change.vpc_cidr }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Sandbox Config Removed (DEMO_MODE=false)"
+            echo ""
+            echo "The expired \`${CLOUD}\` sandbox config \`${SANDBOX_NAME}\` (\`${VPC_CIDR}\`) was removed from \`main\`."
+            echo "Because \`root/versions.tf\` uses local state in this example repo, verify or tear down any live resources in your personal sandbox account/project (or configure a remote backend per the README Design decisions section)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # --- Close the loop on the original GitHub issue ---
+      - name: Comment result on original issue and close it
+        if: matrix.change.request_issue != null
+        uses: actions/github-script@v9
+        env:
+          DEMO_MODE: ${{ needs.detect-changes.outputs.demo_mode }}
+          CHANGE_JSON: ${{ toJSON(matrix.change) }}
+        with:
+          script: |
+            const change = JSON.parse(process.env.CHANGE_JSON);
+            const issueNumber = Number(change.request_issue);
+            if (!Number.isInteger(issueNumber) || issueNumber <= 0) return;
+
+            const demo = process.env.DEMO_MODE === "true";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const modeLabel = demo ? "Simulated (`DEMO_MODE=true`)" : "Real apply (`DEMO_MODE=false`)";
+
+            let body;
+            if (change.action === "destroy") {
+              body = [
+                `### Sandbox decommissioned (${modeLabel})`,
+                "",
+                `The expired **${change.cloud.toUpperCase()}** sandbox \`${change.name}\` has been removed from \`main\`.`,
+                "",
+                `- **Account / Project:** \`${change.name}\``,
+                `- **VPC CIDR:** \`${change.vpc_cidr}\``,
+                `- **Owner:** \`${change.owner_email}\``,
+                `- **Expiry Date:** \`${change.expires_at}\``,
+                `- **Workflow Run:** ${runUrl}`,
+              ].join("\n");
+            } else {
+              body = [
+                `### Sandbox provisioned (${modeLabel})`,
+                "",
+                "| Field | Value |",
+                "| --- | --- |",
+                `| Cloud | ${change.cloud.toUpperCase()} |`,
+                `| Account / Project | \`${change.name}\` |`,
+                `| VPC Size | \`${change.tshirt_size}\` |`,
+                `| VPC CIDR | \`${change.vpc_cidr}\` |`,
+                `| Owner | \`${change.owner_email}\` |`,
+                `| Expiry Date | \`${change.expires_at}\` |`,
+                `| Workflow Run | ${runUrl} |`,
+              ].join("\n");
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body,
+            });
+
+            if (change.action === "apply") {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                state: "closed",
+                state_reason: "completed",
+              });
+            }

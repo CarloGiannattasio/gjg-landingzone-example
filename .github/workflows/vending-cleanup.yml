@@ -1,0 +1,138 @@
+# Scheduled sandbox expiry cleanup workflow.
+# Scans config/{aws,gcp}/sandbox/**/*.json for configs past their expiry date,
+# opens a removal PR for each expired sandbox (idempotently), and comments on
+# the original request issue.
+name: Sandbox Expiry Cleanup
+
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      today:
+        description: "Optional UTC date override (YYYY-MM-DD) for testing expiry detection"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  cleanup-expired:
+    name: cleanup-expired-sandboxes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VENDING_PR_TOKEN || github.token }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Find expired sandbox configs
+        env:
+          TODAY_OVERRIDE: ${{ inputs.today }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TODAY_OVERRIDE}" ]; then
+            python3 scripts/vending/cli.py find-expired --today "${TODAY_OVERRIDE}" > /tmp/expired.json
+          else
+            python3 scripts/vending/cli.py find-expired > /tmp/expired.json
+          fi
+          cat /tmp/expired.json
+
+      - name: Open removal PRs and notify original issues
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.VENDING_PR_TOKEN || github.token }}
+          script: |
+            const fs = require("fs");
+            const { execFileSync } = require("child_process");
+
+            const expired = JSON.parse(fs.readFileSync("/tmp/expired.json", "utf8"));
+            if (!Array.isArray(expired) || expired.length === 0) {
+              core.info("No expired sandbox configs found.");
+              return;
+            }
+
+            execFileSync("git", ["config", "user.name", "github-actions[bot]"]);
+            execFileSync("git", [
+              "config",
+              "user.email",
+              "41898282+github-actions[bot]@users.noreply.github.com",
+            ]);
+
+            for (const item of expired) {
+              const branch = `cleanup/${item.cloud}-${item.name}`;
+              const existing = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: "open",
+                head: `${context.repo.owner}:${branch}`,
+              });
+              if (existing.data.length > 0) {
+                core.info(`Cleanup PR already open for ${item.cloud}/${item.name}: #${existing.data[0].number}`);
+                continue;
+              }
+
+              execFileSync("git", ["checkout", "main"]);
+              execFileSync("git", ["checkout", "-B", branch]);
+              execFileSync("git", ["rm", "-r", item.config_dir]);
+              execFileSync("git", [
+                "commit",
+                "-m",
+                `chore(sandbox): remove expired ${item.cloud} sandbox ${item.name}`,
+              ]);
+              execFileSync("git", ["push", "--force-with-lease", "origin", branch]);
+
+              const issueRef = item.request_issue ? `Refs #${item.request_issue}` : "";
+              const prBody = [
+                `Automated expiry cleanup for **${item.cloud.toUpperCase()}** sandbox \`${item.name}\`.`,
+                "",
+                issueRef,
+                "",
+                "| Field | Value |",
+                "| --- | --- |",
+                `| Cloud | ${item.cloud.toUpperCase()} |`,
+                `| Name | \`${item.name}\` |`,
+                `| Owner | \`${item.owner_email}\` |`,
+                `| Team | \`${item.team}\` |`,
+                `| VPC CIDR | \`${item.vpc_cidr}\` |`,
+                `| Expiry Date | \`${item.expires_at}\` |`,
+                `| Removed Path | \`${item.config_dir}\` |`,
+                "",
+                "Merging this PR removes the config from `main` and triggers the `sandbox` decommission step.",
+              ]
+                .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
+                .join("\n");
+
+              const pr = await github.rest.pulls.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `chore(sandbox): remove expired ${item.cloud.toUpperCase()} sandbox ${item.name}`,
+                head: branch,
+                base: "main",
+                body: prBody,
+              });
+
+              if (item.request_issue) {
+                const comment = [
+                  "### Sandbox expired — cleanup PR opened",
+                  "",
+                  `Sandbox \`${item.name}\` (${item.cloud.toUpperCase()}) passed its expiry date (\`${item.expires_at}\`).`,
+                  `Removal pull request: #${pr.data.number} (${pr.data.html_url}).`,
+                ].join("\n");
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: Number(item.request_issue),
+                  body: comment,
+                });
+              }
+            }

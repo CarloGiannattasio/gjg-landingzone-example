@@ -1,0 +1,90 @@
+name: Request Sandbox Account / Project
+description: Request a temporary AWS sandbox account or GCP sandbox project VPC via self-service PR.
+title: "[Sandbox Request]: "
+labels:
+  - request
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit this form to request a self-service **sandbox** network configuration.
+        Automation validates your inputs, opens a pull request with the generated JSON config, runs `terraform plan` + policy checks, and applies after approval.
+        Sandboxes expire automatically at most **30 days** from the request date.
+
+  - type: dropdown
+    id: cloud
+    attributes:
+      label: Cloud
+      description: Target cloud provider for this sandbox.
+      options:
+        - AWS
+        - GCP
+    validations:
+      required: true
+
+  - type: input
+    id: name
+    attributes:
+      label: Sandbox Name
+      description: Lowercase letters, digits, and hyphens only (3-30 chars, starting with a letter).
+      placeholder: payments-dev
+    validations:
+      required: true
+
+  - type: input
+    id: owner_email
+    attributes:
+      label: Owner Email
+      description: Email address of the engineer responsible for this sandbox.
+      placeholder: alice@example.com
+    validations:
+      required: true
+
+  - type: input
+    id: team
+    attributes:
+      label: Team
+      description: Owning team or business unit (lowercase letters, digits, and hyphens).
+      placeholder: payments
+    validations:
+      required: true
+
+  - type: input
+    id: cost_center
+    attributes:
+      label: Cost Center
+      description: Billing cost center code used for chargeback tags.
+      placeholder: CC-1000
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      description: Self-service vending is restricted to sandbox environments.
+      options:
+        - sandbox
+    validations:
+      required: true
+
+  - type: dropdown
+    id: vpc_size
+    attributes:
+      label: VPC Size
+      description: T-shirt size controlling Availability Zone and NAT Gateway count.
+      options:
+        - "S (Small: 1 AZ, 1 NAT)"
+        - "M (Medium: 2 AZs, 1 NAT)"
+        - "L (Large: 3 AZs, 3 NATs)"
+    validations:
+      required: true
+
+  - type: input
+    id: expiry_date
+    attributes:
+      label: Expiry Date
+      description: Decommission date in YYYY-MM-DD format (UTC). Must be in the future and at most 30 days from today.
+      placeholder: "2026-06-15"
+    validations:
+      required: true
