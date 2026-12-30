@@ -1,0 +1,11 @@
+{
+  "action": "labeled",
+  "label": {
+    "name": "request"
+  },
+  "issue": {
+    "number": 42,
+    "title": "[Sandbox Request]: payments-dev",
+    "body": "### Cloud\n\nAWS\n\n### Sandbox Name\n\npayments-dev\n\n### Owner Email\n\nalice@example.com\n\n### Team\n\npayments\n\n### Cost Center\n\nCC-2040\n\n### Environment\n\nsandbox\n\n### VPC Size\n\nS (Small: 1 AZ, 1 NAT)\n\n### Expiry Date\n\n2026-06-20"
+  }
+}

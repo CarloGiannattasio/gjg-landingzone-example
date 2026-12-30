@@ -1,21 +1,23 @@
-# Real AWS when aws_endpoint_url is null: region and default tags come from
-# the account JSON, and credentials come from the default chain (GitHub OIDC
-# in CI). A non-null URL is the local Moto plan path. Dummy keys and the
-# endpoints block exist only in that case, so an unset variable does not
-# point the provider at localhost.
+# Real AWS when aws_endpoint_url is null and enable_aws is true: region and
+# default tags come from the account JSON, and credentials come from the
+# default chain (GitHub OIDC in CI). A non-null URL is the local Moto plan
+# path. When enable_aws is false (GCP-only sandbox apply), dummy local flags
+# keep AWS provider init offline without touching AWS credentials.
 locals {
   moto_endpoint     = var.aws_endpoint_url
   gcp_mock_endpoint = var.gcp_endpoint_url
+  aws_offline_auth  = local.moto_endpoint != null || !var.enable_aws
+  gcp_offline_auth  = local.gcp_mock_endpoint != null || !var.enable_gcp
 }
 
 provider "aws" {
   region = local.aws_config.region
 
-  access_key                  = local.moto_endpoint != null ? "testing" : null
-  secret_key                  = local.moto_endpoint != null ? "testing" : null
-  skip_credentials_validation = local.moto_endpoint != null ? true : null
-  skip_metadata_api_check     = local.moto_endpoint != null ? true : null
-  skip_requesting_account_id  = local.moto_endpoint != null ? true : null
+  access_key                  = local.aws_offline_auth ? "testing" : null
+  secret_key                  = local.aws_offline_auth ? "testing" : null
+  skip_credentials_validation = local.aws_offline_auth ? true : null
+  skip_metadata_api_check     = local.aws_offline_auth ? true : null
+  skip_requesting_account_id  = local.aws_offline_auth ? true : null
 
   default_tags {
     tags = local.aws_config.mandatory_tags
@@ -36,16 +38,16 @@ provider "aws" {
   }
 }
 
-# Real GCP when gcp_endpoint_url is null: project and region come from the
-# project JSON, and credentials come from the environment (Application Default
-# Credentials or GOOGLE_APPLICATION_CREDENTIALS in CI). A non-null URL is the
-# local mock plan path. The dummy access token and compute_custom_endpoint
-# exist only in that case, so an unset variable does not point Compute at the mock.
+# Real GCP when gcp_endpoint_url is null and enable_gcp is true: project and
+# region come from the project JSON (or gcp_project_id_override), and
+# credentials come from the environment (WIF or ADC in CI). A non-null URL is
+# the local mock plan path. When enable_gcp is false (AWS-only sandbox apply),
+# the dummy token avoids requiring GCP credentials.
 provider "google" {
-  project = local.gcp_config.project_id
+  project = local.gcp_project_id
   region  = local.gcp_config.region
 
-  access_token = local.gcp_mock_endpoint != null ? "testing" : null
+  access_token = local.gcp_offline_auth ? "testing" : null
 
   # hashicorp/google has no single API host. compute_custom_endpoint replaces
   # the Compute base URL for networks, subnets, routers, and Cloud NAT.

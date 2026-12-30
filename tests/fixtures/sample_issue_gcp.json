@@ -1,0 +1,11 @@
+{
+  "action": "labeled",
+  "label": {
+    "name": "request"
+  },
+  "issue": {
+    "number": 43,
+    "title": "[Sandbox Request]: analytics-lab",
+    "body": "### Cloud\n\nGCP\n\n### Sandbox Name\n\nanalytics-lab\n\n### Owner Email\n\nbob@example.com\n\n### Team\n\ndata-platform\n\n### Cost Center\n\nCC-3099\n\n### Environment\n\nsandbox\n\n### VPC Size\n\nM (Medium: 2 AZs, 1 NAT)\n\n### Expiry Date\n\n2026-06-25"
+  }
+}

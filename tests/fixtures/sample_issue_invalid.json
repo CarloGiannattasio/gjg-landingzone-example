@@ -1,0 +1,11 @@
+{
+  "action": "labeled",
+  "label": {
+    "name": "request"
+  },
+  "issue": {
+    "number": 44,
+    "title": "[Sandbox Request]: invalid example",
+    "body": "### Cloud\n\nAzure\n\n### Sandbox Name\n\nBad_Name-\n\n### Owner Email\n\nnot-an-email\n\n### Team\n\n_No response_\n\n### Cost Center\n\n!!\n\n### Environment\n\nprod\n\n### VPC Size\n\nXL\n\n### Expiry Date\n\n2026-08-15"
+  }
+}

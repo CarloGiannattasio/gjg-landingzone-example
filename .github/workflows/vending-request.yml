@@ -1,0 +1,205 @@
+# Self-service sandbox vending request workflow.
+# Triggered when an issue receives the `request` label (automatically added by
+# .github/ISSUE_TEMPLATE/request-sandbox.yml, or manually re-applied after edits).
+# Uses optional VENDING_PR_TOKEN so opened PRs auto-trigger pull_request checks;
+# falls back to GITHUB_TOKEN when unset.
+name: Sandbox Vending Request
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  process-request:
+    name: process-request
+    if: github.event.label.name == 'request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VENDING_PR_TOKEN || github.token }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Write issue body via github-script to avoid shell-interpolation issues
+      # with arbitrary characters inside user-submitted issue text.
+      - name: Save issue body to file
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const body = context.payload.issue.body || "";
+            fs.writeFileSync("/tmp/issue-body.md", body, "utf8");
+
+      - name: Validate request and generate sandbox config
+        id: vending
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set +e
+          python3 scripts/vending/cli.py process-request \
+            --issue-body-file /tmp/issue-body.md \
+            --issue-number "${ISSUE_NUMBER}" \
+            --write \
+            --output-json /tmp/vending-result.json
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment validation errors on issue
+        if: steps.vending.outputs.valid != 'true'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const result = JSON.parse(fs.readFileSync("/tmp/vending-result.json", "utf8"));
+            const bullets = (result.errors || ["Unknown validation error."])
+              .map((err) => `- ${err}`)
+              .join("\n");
+            const body = [
+              "### Sandbox request validation failed",
+              "",
+              "Please fix the following issue(s) in the form above, then re-apply the `request` label to re-run automation:",
+              "",
+              bullets,
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                name: "request",
+              });
+            } catch (error) {
+              core.info(`Could not remove 'request' label: ${error.message}`);
+            }
+
+      - name: Commit and push sandbox config branch
+        if: steps.vending.outputs.valid == 'true'
+        id: git_push
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("/tmp/vending-result.json").read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"branch={result['branch_name']}\n")
+              fh.write(f"config_path={result['config_path']}\n")
+              fh.write(f"cloud={result['parsed']['cloud']}\n")
+              fh.write(f"name={result['parsed']['name']}\n")
+          PY
+
+          branch=$(python3 -c 'import json; print(json.load(open("/tmp/vending-result.json"))["branch_name"])')
+          config_path=$(python3 -c 'import json; print(json.load(open("/tmp/vending-result.json"))["config_path"])')
+          cloud=$(python3 -c 'import json; print(json.load(open("/tmp/vending-result.json"))["parsed"]["cloud"])')
+          name=$(python3 -c 'import json; print(json.load(open("/tmp/vending-result.json"))["parsed"]["name"])')
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${branch}"
+          git add "${config_path}"
+          git commit -m "feat(sandbox): vend ${cloud} sandbox ${name} (issue #${{ github.event.issue.number }})"
+          git push --force-with-lease origin "${branch}"
+
+      - name: Open pull request and comment back on issue
+        if: steps.vending.outputs.valid == 'true'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.VENDING_PR_TOKEN || github.token }}
+          script: |
+            const fs = require("fs");
+            const result = JSON.parse(fs.readFileSync("/tmp/vending-result.json", "utf8"));
+            const parsed = result.parsed;
+            const cfg = result.config;
+            const branch = result.branch_name;
+            const issueNumber = context.issue.number;
+            const cloudUpper = parsed.cloud.toUpperCase();
+
+            const existing = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              head: `${context.repo.owner}:${branch}`,
+            });
+
+            let pr = existing.data[0];
+            if (!pr) {
+              // Uses Refs (not Closes) so the issue stays open until the apply
+              // workflow finishes after merge and closes the loop.
+              const prBody = [
+                `Automated self-service sandbox request from #${issueNumber}.`,
+                "",
+                `Refs #${issueNumber}`,
+                "",
+                "| Field | Value |",
+                "| --- | --- |",
+                `| Cloud | ${cloudUpper} |`,
+                `| Name | \`${parsed.name}\` |`,
+                `| Owner | \`${parsed.owner_email}\` |`,
+                `| Team | \`${parsed.team}\` |`,
+                `| Cost Center | \`${parsed.cost_center}\` |`,
+                `| Environment | \`sandbox\` |`,
+                `| VPC Size | \`${parsed.vpc_size}\` |`,
+                `| VPC CIDR | \`${cfg.vpc.cidr_block}\` |`,
+                `| Expiry Date | \`${parsed.expiry_date}\` |`,
+                `| Config Path | \`${result.config_path}\` |`,
+                "",
+                "The Landing Zone Pipeline will run lint, Checkov, tag/naming policy checks, and Terraform plans on this PR.",
+                "Merging to `main` triggers the `sandbox` environment apply workflow.",
+              ].join("\n");
+
+              const created = await github.rest.pulls.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `feat(sandbox): vend ${cloudUpper} sandbox ${parsed.name}`,
+                head: branch,
+                base: "main",
+                body: prBody,
+              });
+              pr = created.data;
+            }
+
+            const issueComment = [
+              "### Sandbox request validated",
+              "",
+              `Opened pull request #${pr.number} (${pr.html_url}) with \`${result.config_path}\`.`,
+              "",
+              `- **Cloud:** ${cloudUpper}`,
+              `- **Name:** \`${parsed.name}\``,
+              `- **VPC Size / CIDR:** \`${parsed.vpc_size}\` / \`${cfg.vpc.cidr_block}\``,
+              `- **Expiry Date:** \`${parsed.expiry_date}\``,
+              "",
+              "Once the PR checks pass, is reviewed, and merged to `main`, the apply workflow will run under the `sandbox` environment and report back here.",
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: issueComment,
+            });
